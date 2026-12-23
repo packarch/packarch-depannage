@@ -35,6 +35,8 @@ const QString UP_UNIT = u"packarch-depannage-up"_s;
 /// Instance de tailscaled de la session
 const QString TSD_UNIT = u"packarch-depannage-tailscaled"_s;
 const QString TAILSCALED = u"/usr/sbin/tailscaled"_s;
+/// Socket de cette instance quand elle tourne à côté du Tailscale du système
+const QString BESIDE_SOCKET = u"/run/packarch-depannage/tailscaled.sock"_s;
 const QString STOP_UNIT = u"packarch-depannage-stop"_s;
 const QString BIN = u"/usr/bin/packarch-depannage"_s;
 /// Clé de connexion déposée par la personne qui dépanne (root seulement). Propre
@@ -49,6 +51,10 @@ const QString KEY_TIMEOUT = u"30s"_s;
 struct Saved {
     qint64 end = 0;
     QString hostname;
+    /// Session à côté du Tailscale du système (voir session.hpp)
+    bool beside = false;
+    /// Socket de l'instance de tailscaled de la session (vide : celui par défaut)
+    QString socket() const { return beside ? BESIDE_SOCKET : QString(); }
 };
 
 void say(const QString& text) {
@@ -63,7 +69,7 @@ std::optional<Saved> load() {
     const QJsonObject o = doc.object();
     if (!o.value("end"_L1).isDouble() || !o.value("hostname"_L1).isString())
         return std::nullopt;
-    return Saved{o.value("end"_L1).toInteger(), o.value("hostname"_L1).toString()};
+    return Saved{o.value("end"_L1).toInteger(), o.value("hostname"_L1).toString(), o.value("beside"_L1).toBool()};
 }
 
 Error save(const Saved& s) {
@@ -76,6 +82,7 @@ Error save(const Saved& s) {
     QJsonObject o;
     o.insert("end"_L1, s.end);
     o.insert("hostname"_L1, s.hostname);
+    o.insert("beside"_L1, s.beside);
     f.write(QJsonDocument(o).toJson(QJsonDocument::Compact));
     return {};
 }
@@ -117,20 +124,48 @@ bool sessionTailscaledActive() {
     return run(u"systemctl"_s, {u"is-active"_s, u"--quiet"_s, TSD_UNIT + u".service"_s});
 }
 
-/// Lance l'instance de tailscaled de la session : état en mémoire (machine
-/// éphémère), mêmes réglages que le service du système (socket, nettoyage du
-/// réseau à l'arrêt)
-bool startSessionTailscaled(QString* err) {
-    return run(u"systemd-run"_s,
-               {u"--unit="_s + TSD_UNIT, u"--collect"_s,
-                u"--description=Tailscale du dépannage à distance (Packarch)"_s,
-                u"-p"_s, u"Type=notify"_s,
-                u"-p"_s, u"RuntimeDirectory=tailscale packarch-depannage"_s,
-                u"-p"_s, u"RuntimeDirectoryMode=0755"_s,
-                u"-p"_s, u"ExecStopPost=%1 --cleanup"_s.arg(TAILSCALED),
-                TAILSCALED, u"--state=mem:"_s, u"--statedir=/run/packarch-depannage/tailscale"_s,
-                u"--socket=/run/tailscale/tailscaled.sock"_s, u"--port=0"_s},
-               err);
+/// Lance l'instance de tailscaled de la session (voir tailscaledArgs)
+bool startSessionTailscaled(bool beside, QString* err) {
+    QStringList args{u"--unit="_s + TSD_UNIT, u"--collect"_s,
+                     u"--description=Tailscale du dépannage à distance (Packarch)"_s,
+                     u"-p"_s, u"Type=notify"_s,
+                     u"-p"_s, u"RuntimeDirectoryMode=0755"_s};
+    if (beside) {
+        // /run/tailscale et le réseau sont ceux du Tailscale du système : ni l'un
+        // ni l'autre ne sont touchés, au démarrage comme à l'arrêt
+        args += {u"-p"_s, u"RuntimeDirectory=packarch-depannage"_s};
+    } else {
+        args += {u"-p"_s, u"RuntimeDirectory=tailscale packarch-depannage"_s,
+                 u"-p"_s, u"ExecStopPost=%1 --cleanup"_s.arg(TAILSCALED)};
+    }
+    return run(u"systemd-run"_s, args + QStringList{TAILSCALED} + tailscaledArgs(beside), err);
+}
+
+/// tailscale ARGS, adressé à l'instance de la session
+bool ts(const Saved& saved, const QStringList& args, QString* err = nullptr) {
+    const QStringList socket = saved.beside ? QStringList{u"--socket="_s + BESIDE_SOCKET} : QStringList();
+    return run(u"tailscale"_s, socket + args, err);
+}
+
+/// Processus principal de l'instance de tailscaled de la session
+qint64 sessionTailscaledPid() {
+    QProcess process;
+    process.setStandardErrorFile(QProcess::nullDevice());
+    process.start(u"systemctl"_s, {u"show"_s, u"-p"_s, u"MainPID"_s, u"--value"_s, TSD_UNIT + u".service"_s});
+    if (!process.waitForFinished(5000))
+        return 0;
+    return QString::fromUtf8(process.readAllStandardOutput()).trimmed().toLongLong();
+}
+
+/// Processus parent de PID (0 si inconnu)
+qint64 parentPid(const QString& pid) {
+    QFile f(u"/proc/%1/stat"_s.arg(pid));
+    if (!f.open(QIODevice::ReadOnly))
+        return 0;
+    // « pid (nom) état parent … » : le nom peut contenir des espaces et des parenthèses
+    const QByteArray stat = f.readAll();
+    const QList<QByteArray> fields = stat.mid(stat.lastIndexOf(')') + 1).simplified().split(' ');
+    return fields.size() > 1 ? fields[1].toLongLong() : 0;
 }
 
 /// Programme l'arrêt de la session dans SECS secondes (remplace l'ancien)
@@ -142,8 +177,9 @@ Error scheduleStop(qint64 secs) {
     return {};
 }
 
-/// Processus des connexions Tailscale SSH (« tailscaled be-child ssh »)
-int sshSessions() {
+/// Processus des connexions Tailscale SSH (« tailscaled be-child ssh »).
+/// PARENT : seulement ceux de ce tailscaled (0 : tous).
+int sshSessions(qint64 parent) {
     int count = 0;
     const QStringList pids = QDir(u"/proc"_s).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
     for (const QString& pid : pids) {
@@ -157,7 +193,8 @@ int sshSessions() {
         const QList<QByteArray> args = f.readAll().split('\0');
         for (qsizetype i = 0; i + 1 < args.size(); ++i) {
             if (args[i] == "be-child" && args[i + 1] == "ssh") {
-                ++count;
+                if (parent == 0 || parentPid(pid) == parent)
+                    ++count;
                 break;
             }
         }
@@ -268,6 +305,15 @@ QString machineName(const QString& raw) {
     return u"packarch-"_s + name;
 }
 
+QStringList tailscaledArgs(bool beside) {
+    QStringList args{u"--state=mem:"_s, u"--statedir=/run/packarch-depannage/tailscale"_s, u"--port=0"_s};
+    if (beside)
+        args += {u"--socket="_s + BESIDE_SOCKET, u"--tun=userspace-networking"_s};
+    else
+        args += u"--socket=/run/tailscale/tailscaled.sock"_s;
+    return args;
+}
+
 QString hostname() {
     QFile f(u"/etc/hostname"_s);
     return machineName(f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString());
@@ -286,28 +332,28 @@ Error requireRoot() {
 Error start(qint64 minutes) {
     if (const Error e = requireRoot(); !e.isEmpty())
         return e;
-    if (const auto s = load()) {
-        if (s->end > now()) {
-            say(u"Session déjà en cours (%1)."_s.arg(s->hostname));
-            return {};
-        }
-    } else if (systemTailscaledActive()) {
-        // Tailscale utilisé pour autre chose sur cet ordinateur : on n'y touche pas
-        return u"Tailscale est déjà utilisé sur cet ordinateur, en dehors du dépannage"_s;
+    const auto old = load();
+    if (old && old->end > now()) {
+        say(u"Session déjà en cours (%1)."_s.arg(old->hostname));
+        return {};
     }
-    const QString host = hostname();
-    const qint64 end = now() + minutes * 60;
-    if (const Error e = save({end, host}); !e.isEmpty())
+    const bool running = sessionTailscaledActive();
+    // Tailscale utilisé pour autre chose sur cet ordinateur : on n'y touche pas,
+    // la session tourne à côté. Instance restée d'une session finie : la sienne.
+    const bool beside = running ? (old && old->beside) : systemTailscaledActive();
+    const Saved saved{now() + minutes * 60, hostname(), beside};
+    const QString host = saved.hostname;
+    if (const Error e = save(saved); !e.isEmpty())
         return e;
-    if (!sessionTailscaledActive()) {
+    if (!running) {
         QString err;
-        if (!startSessionTailscaled(&err)) {
+        if (!startSessionTailscaled(beside, &err)) {
             QFile::remove(STATE);
             return u"impossible de démarrer tailscaled (%1)"_s.arg(err);
         }
     }
     // tailscaled prêt à répondre
-    for (int i = 0; i < 50 && !tailscale::status(); ++i)
+    for (int i = 0; i < 50 && !tailscale::status(saved.socket()); ++i)
         QThread::msleep(200);
     // Le dossier de la session existe (RuntimeDirectory de tailscaled)
     if (const Error e = chatfile::ensure(); !e.isEmpty())
@@ -344,7 +390,8 @@ Error extend(qint64 minutes) {
 Error stop(bool ifActive) {
     if (const Error e = requireRoot(); !e.isEmpty())
         return e;
-    if (ifActive && !load())
+    const auto saved = load();
+    if (ifActive && !saved)
         return {};
     run(u"systemctl"_s, {u"stop"_s, STOP_UNIT + u".timer"_s});
     run(u"systemctl"_s, {u"stop"_s, UP_UNIT + u".service"_s});
@@ -352,7 +399,8 @@ Error stop(bool ifActive) {
         chatfile::announceStop();
         // Retire la machine éphémère du réseau tout de suite (sans cela,
         // Tailscale la supprime peu après sa déconnexion)
-        run(u"tailscale"_s, {u"logout"_s});
+        // (sans état enregistré, pas de session à côté : l'instance par défaut)
+        ts(saved.value_or(Saved{}), {u"logout"_s});
         run(u"systemctl"_s, {u"stop"_s, TSD_UNIT + u".service"_s});
     }
     QFile::remove(STATE);
@@ -433,12 +481,16 @@ Error connectRun() {
     const auto saved = load();
     if (!saved)
         return u"aucune session en cours"_s;
+    // Jamais le Tailscale du système : la session à côté de lui ne se connecte
+    // que par sa propre instance
+    if (!sessionTailscaledActive())
+        return u"le Tailscale de la session ne tourne pas"_s;
     const QStringList up{u"up"_s, u"--ssh"_s, u"--reset"_s, u"--hostname="_s + saved->hostname,
                          u"--advertise-tags=%1"_s.arg(QLatin1StringView(tailscale::TAG))};
     if (QFile::exists(KEY)) {
         // La clé est lue par tailscale dans le fichier : elle n'apparaît dans aucune commande
         QString err;
-        if (run(u"tailscale"_s, up + QStringList{u"--auth-key=file:"_s + KEY, u"--timeout="_s + KEY_TIMEOUT}, &err)) {
+        if (ts(*saved, up + QStringList{u"--auth-key=file:"_s + KEY, u"--timeout="_s + KEY_TIMEOUT}, &err)) {
             say(u"Connecté avec la clé de connexion."_s);
             return {};
         }
@@ -450,7 +502,7 @@ Error connectRun() {
             QFile::remove(KEY);
     }
     QString err;
-    if (!run(u"tailscale"_s, up + QStringList{u"--timeout=0"_s}, &err))
+    if (!ts(*saved, up + QStringList{u"--timeout=0"_s}, &err))
         return u"tailscale up : %1"_s.arg(err);
     return {};
 }
@@ -497,7 +549,7 @@ Status status() {
     st.end = saved->end;
     st.hostname = saved->hostname;
     if (sessionTailscaledActive()) {
-        if (const auto j = tailscale::status()) {
+        if (const auto j = tailscale::status(saved->socket())) {
             st.backend = j->value("BackendState"_L1).toString();
             st.authUrl = text(j->value("AuthURL"_L1));
             if (const auto p = lastPeer(*j)) {
@@ -516,7 +568,12 @@ Status status() {
     // Le nom sous lequel la personne qui dépanne s'est présentée, plutôt que celui de son compte Tailscale
     if (const QString name = helperName(); !name.isEmpty())
         st.helperName = name;
-    st.sshSessions = sshSessions();
+    // À côté du Tailscale du système : ses connexions SSH ne sont pas un dépannage
+    if (!saved->beside) {
+        st.sshSessions = sshSessions(0);
+    } else if (const qint64 pid = sessionTailscaledPid(); pid > 0) {
+        st.sshSessions = sshSessions(pid);
+    }
     return st;
 }
 

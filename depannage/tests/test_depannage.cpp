@@ -39,6 +39,20 @@ private slots:
         QCOMPARE(session::unixTime(u"2026-11-01T10:00:00Z"_s).value(), 1793527200);
     }
 
+    void tailscaledBeside() {
+        // Seule sur l'ordinateur : le socket par défaut, le réseau du système
+        const QStringList alone = session::tailscaledArgs(false);
+        QVERIFY(alone.contains(u"--socket=/run/tailscale/tailscaled.sock"_s));
+        QVERIFY(!alone.join(u' ').contains(u"userspace"_s));
+        // À côté du Tailscale du système : rien de commun avec lui
+        const QStringList beside = session::tailscaledArgs(true);
+        QVERIFY(beside.contains(u"--tun=userspace-networking"_s));
+        QVERIFY(beside.contains(u"--socket=/run/packarch-depannage/tailscaled.sock"_s));
+        QVERIFY(!beside.join(u' ').contains(u"/run/tailscale/"_s));
+        for (const QStringList& args : {alone, beside})
+            QVERIFY(args.contains(u"--state=mem:"_s));
+    }
+
     void machineNames() {
         QCOMPARE(session::machineName(u"PC-Maman\n"_s), u"packarch-pc-maman"_s);
         QCOMPARE(session::machineName(u"Salon de Mamie"_s), u"packarch-salon-de-mamie"_s);

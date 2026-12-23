@@ -9,10 +9,17 @@
 // la supprime du réseau dès qu'elle se déconnecte (`tailscale logout` à
 // l'arrêt), ou peu après si l'ordinateur s'éteint. Rien n'est écrit sur le
 // disque (dossiers dans /run, effacés à l'arrêt de l'instance).
+//
+// Si Tailscale sert déjà à autre chose sur l'ordinateur (service tailscaled du
+// système actif : l'ordinateur de la personne qui dépanne, par exemple), la
+// session tourne **à côté** sans y toucher : son instance a son propre socket
+// et son réseau en mode utilisateur (`--tun=userspace-networking`), sans
+// interface, routes, pare-feu ni DNS. Tailscale SSH y fonctionne de la même façon.
 #pragma once
 
 #include <QJsonObject>
 #include <QString>
+#include <QStringList>
 #include <optional>
 
 namespace session {
@@ -72,6 +79,9 @@ qint64 now();
 QString hostname();
 /// packarch-<RAW> en minuscules, lettres, chiffres et tirets
 QString machineName(const QString& raw);
+/// Options de l'instance de tailscaled de la session. BESIDE : à côté du
+/// Tailscale du système (socket à part, réseau en mode utilisateur).
+QStringList tailscaledArgs(bool beside);
 /// Session en cours ?
 bool active();
 Error requireRoot();

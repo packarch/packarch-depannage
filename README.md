@@ -174,8 +174,14 @@ Si l'ordinateur est éteint pendant une session, `packarch-depannage-cleanup.ser
 termine au démarrage suivant. Sans clé de connexion (voir plus haut), aucun secret n'est stocké sur
 l'ordinateur : c'est la personne qui dépanne qui valide chaque connexion en ouvrant le lien.
 
-Si Tailscale est déjà utilisé sur l'ordinateur pour autre chose, le dépannage refuse de
-démarrer (il n'y touche pas).
+Si Tailscale est déjà utilisé sur l'ordinateur pour autre chose (le service `tailscaled` du
+système est actif : c'est le cas de l'ordinateur de la personne qui dépanne, avec Packarch
+Admin), le dépannage n'y touche pas et tourne **à côté** : son instance de `tailscaled` a son
+propre socket (`/run/packarch-depannage/tailscaled.sock`) et son réseau en mode utilisateur
+(`--tun=userspace-networking`), sans interface réseau, routes, pare-feu ni DNS. L'ordinateur
+est alors deux fois dans le réseau : sous son nom habituel, et comme machine `packarch-…` le
+temps de la session. Pour interroger cette instance à la main :
+`tailscale --socket=/run/packarch-depannage/tailscaled.sock status`.
 
 ## Réglage du réseau Tailscale (une fois, par la personne qui dépanne)
 
